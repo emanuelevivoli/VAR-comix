@@ -1,4 +1,5 @@
-from typing import Tuple
+from typing import Optional, Tuple
+import torch
 import torch.nn as nn
 
 from .quant import VectorQuantizer2
@@ -8,17 +9,30 @@ from .vqvae import VQVAE
 
 def build_vae_var(
     # Shared args
-    device, patch_nums=(1, 2, 3, 4, 5, 6, 8, 10, 13, 16),   # 10 steps by default
+    device: torch.device, patch_nums:Tuple[int, ...] = (1, 2, 3, 4, 5, 6, 8, 10, 13, 16),   # 10 steps by default
     # VQVAE args
-    V=4096, Cvae=32, ch=160, share_quant_resi=4,
+    V:int =4096, Cvae:int =32, ch:int =160, share_quant_resi:int =4,
     # VAR args
-    num_classes=1000, depth=16, shared_aln=False, attn_l2_norm=True,
-    flash_if_available=True, fused_if_available=True,
-    init_adaln=0.5, init_adaln_gamma=1e-5, init_head=0.02, init_std=-1,    # init_std < 0: automated
+    num_classes:Optional[int]=1000,
+    depth: int=16, 
+    shared_aln: bool=False, 
+    attn_l2_norm: bool=True,
+    # ---
+    flash_if_available: bool=True,
+    fused_if_available: bool=True,
+    init_adaln: float=0.5,
+    init_adaln_gamma: float=1e-5,
+    init_head: float=0.02,
+    init_std: float=-1,    # init_std < 0: automated
+    # VARHF args
+    approach: Optional[str] = None,
+    feature_mapper=None,   # New parameter for FeatureMapper
+    # padding_manager=None,
 ) -> Tuple[VQVAE, VAR]:
-    heads = depth
-    width = depth * 64
-    dpr = 0.1 * depth/24
+    # VAR args
+    heads: int = depth
+    width: int = depth * 64
+    dpr: float = 0.1 * depth/24
     
     # disable built-in initialization for speed
     for clz in (nn.Linear, nn.LayerNorm, nn.BatchNorm2d, nn.SyncBatchNorm, nn.Conv1d, nn.Conv2d, nn.ConvTranspose1d, nn.ConvTranspose2d):
@@ -33,6 +47,8 @@ def build_vae_var(
         attn_l2_norm=attn_l2_norm,
         patch_nums=patch_nums,
         flash_if_available=flash_if_available, fused_if_available=fused_if_available,
+        approach=approach, feature_mapper=feature_mapper
+        # padding_manager=padding_manager
     ).to(device)
     var_wo_ddp.init_weights(init_adaln=init_adaln, init_adaln_gamma=init_adaln_gamma, init_head=init_head, init_std=init_std)
     

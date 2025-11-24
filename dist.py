@@ -2,15 +2,22 @@ import datetime
 import functools
 import os
 import sys
-from typing import List
-from typing import Union
+from typing import List,Union
+
+if sys.version_info >= (3, 10):
+    from typing import TypeAlias
+else:
+    from typing import Any as TypeAlias
 
 import torch
 import torch.distributed as tdist
 import torch.multiprocessing as mp
 
+
 __rank, __local_rank, __world_size, __device = 0, 0, 1, 'cuda' if torch.cuda.is_available() else 'cpu'
 __initialized = False
+
+DeviceLikeType = Union[str, torch.device, int]
 
 
 def initialized():
@@ -60,9 +67,9 @@ def get_local_rank():
 def get_world_size():
     return __world_size
 
-
-def get_device():
-    return __device
+# TODO: changed this to return torch.device
+def get_device() -> DeviceLikeType:
+    return torch.device(__device)
 
 
 def set_gpu_id(gpu_id: int):

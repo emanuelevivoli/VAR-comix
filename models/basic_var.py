@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.helpers import DropPath, drop_path
+from models.helpers import DropPath
 
 
 # this file only provides the 3 blocks used in VAR transformer
@@ -12,7 +12,7 @@ __all__ = ['FFN', 'AdaLNSelfAttn', 'AdaLNBeforeHead']
 
 
 # automatically import fused operators
-dropout_add_layer_norm = fused_mlp_func = memory_efficient_attention = flash_attn_func = None
+dropout_add_layer_norm = fused_mlp_func = memory_efficient_attention = flash_attn_func = flash_attn_varlen_func = None
 try:
     from flash_attn.ops.layer_norm import dropout_add_layer_norm
     from flash_attn.ops.fused_dense import fused_mlp_func
@@ -20,7 +20,8 @@ except ImportError: pass
 # automatically import faster attention implementations
 try: from xformers.ops import memory_efficient_attention
 except ImportError: pass
-try: from flash_attn import flash_attn_func              # qkv: BLHc, ret: BLHcq
+try: 
+    from flash_attn import flash_attn_func, flash_attn_varlen_func             # qkv: BLHc, ret: BLHcq
 except ImportError: pass
 try: from torch.nn.functional import scaled_dot_product_attention as slow_attn    # q, k, v: BHLc
 except ImportError:
@@ -87,7 +88,35 @@ class SelfAttention(nn.Module):
     def kv_caching(self, enable: bool): self.caching, self.cached_k, self.cached_v = enable, None, None
     
     # NOTE: attn_bias is None during inference because kv cache is enabled
-    def forward(self, x, attn_bias):
+    def forward(self, x, attn_bias, cu_seqlens=None, max_seqlen=None):
+        if cu_seqlens is not None:
+            # Packed sequence mode for Flash Attention varlen
+            total_tokens, C = x.shape
+            qkv = F.linear(input=x, weight=self.mat_qkv.weight, bias=torch.cat((self.q_bias, self.zero_k_bias, self.v_bias)))
+            qkv = qkv.view(total_tokens, 3, self.num_heads, self.head_dim)
+            
+            if self.attn_l2_norm:
+                # TODO: implement L2 norm for packed sequence if needed
+                pass
+                
+            dropout_p = self.attn_drop if self.training else 0.0
+            
+            # Flash Attention varlen
+            # qkv: (total_tokens, 3, nheads, headdim)
+            q, k, v = qkv.unbind(1)
+            
+            oup = flash_attn_varlen_func(
+                q, k, v, 
+                cu_seqlens_q=cu_seqlens, cu_seqlens_k=cu_seqlens,
+                max_seqlen_q=max_seqlen, max_seqlen_k=max_seqlen,
+                dropout_p=0.0, 
+                softmax_scale=self.scale, causal=True
+            )
+            # oup: (total_tokens, nheads, headdim)
+            oup = oup.view(total_tokens, C)
+            
+            return self.proj_drop(self.proj(oup))
+
         B, L, C = x.shape
         
         qkv = F.linear(input=x, weight=self.mat_qkv.weight, bias=torch.cat((self.q_bias, self.zero_k_bias, self.v_bias))).view(B, L, 3, self.num_heads, self.head_dim)
@@ -149,12 +178,17 @@ class AdaLNSelfAttn(nn.Module):
         self.fused_add_norm_fn = None
     
     # NOTE: attn_bias is None during inference because kv cache is enabled
-    def forward(self, x, cond_BD, attn_bias):   # C: embed_dim, D: cond_dim
+    def forward(self, x, cond_BD, attn_bias, cu_seqlens=None, max_seqlen=None):   # C: embed_dim, D: cond_dim
         if self.shared_aln:
             gamma1, gamma2, scale1, scale2, shift1, shift2 = (self.ada_gss + cond_BD).unbind(2) # 116C + B16C =unbind(2)=> 6 B1C
         else:
             gamma1, gamma2, scale1, scale2, shift1, shift2 = self.ada_lin(cond_BD).view(-1, 1, 6, self.C).unbind(2)
-        x = x + self.drop_path(self.attn( self.ln_wo_grad(x).mul(scale1.add(1)).add_(shift1), attn_bias=attn_bias ).mul_(gamma1))
+            
+        # Handle packed sequence (2D x)
+        if x.dim() == 2:
+             gamma1, gamma2, scale1, scale2, shift1, shift2 = [t.squeeze(1) for t in [gamma1, gamma2, scale1, scale2, shift1, shift2]]
+             
+        x = x + self.drop_path(self.attn( self.ln_wo_grad(x).mul(scale1.add(1)).add_(shift1), attn_bias=attn_bias, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen ).mul_(gamma1))
         x = x + self.drop_path(self.ffn( self.ln_wo_grad(x).mul(scale2.add(1)).add_(shift2) ).mul(gamma2)) # this mul(gamma2) cannot be in-placed when FusedMLP is used
         return x
     

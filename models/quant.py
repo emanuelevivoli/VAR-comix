@@ -1,12 +1,11 @@
-from typing import List, Optional, Sequence, Tuple, Union
-
-import numpy as np
 import torch
-from torch import distributed as tdist, nn as nn
 from torch.nn import functional as F
+from torch import distributed as tdist, nn as nn
 
 import dist
+import numpy as np
 
+from typing import List, Optional, Sequence, Tuple, Union
 
 # this file only provides the VectorQuantizer2 used in VQVAE
 __all__ = ['VectorQuantizer2',]
@@ -58,7 +57,7 @@ class VectorQuantizer2(nn.Module):
         f_rest = f_no_grad.clone()
         f_hat = torch.zeros_like(f_rest)
         
-        with torch.cuda.amp.autocast(enabled=False):
+        with torch.amp.autocast('cuda', enabled=False):
             mean_vq_loss: torch.Tensor = 0.0
             vocab_hit_V = torch.zeros(self.vocab_size, dtype=torch.float, device=f_BChw.device)
             SN = len(self.v_patch_nums)
@@ -166,20 +165,21 @@ class VectorQuantizer2(nn.Module):
         return f_hat_or_idx_Bl
     
     # ===================== idxBl_to_var_input: only used in VAR training, for getting teacher-forcing input =====================
-    def idxBl_to_var_input(self, gt_ms_idx_Bl: List[torch.Tensor]) -> torch.Tensor:
+    def idxBl_to_var_input(self, gt_ms_idx_Bl: List[torch.Tensor], v_patch_nums: Optional[Sequence[Union[int, Tuple[int, int]]]] = None) -> torch.Tensor:
         next_scales = []
         B = gt_ms_idx_Bl[0].shape[0]
         C = self.Cvae
-        H = W = self.v_patch_nums[-1]
-        SN = len(self.v_patch_nums)
+        v_patch_nums = v_patch_nums or self.v_patch_nums
+        H = W = v_patch_nums[-1]
+        SN = len(v_patch_nums)
         
         f_hat = gt_ms_idx_Bl[0].new_zeros(B, C, H, W, dtype=torch.float32)
-        pn_next: int = self.v_patch_nums[0]
+        pn_next: int = v_patch_nums[0]
         for si in range(SN-1):
             if self.prog_si == 0 or (0 <= self.prog_si-1 < si): break   # progressive training: not supported yet, prog_si always -1
             h_BChw = F.interpolate(self.embedding(gt_ms_idx_Bl[si]).transpose_(1, 2).view(B, C, pn_next, pn_next), size=(H, W), mode='bicubic')
             f_hat.add_(self.quant_resi[si/(SN-1)](h_BChw))
-            pn_next = self.v_patch_nums[si+1]
+            pn_next = v_patch_nums[si+1]
             next_scales.append(F.interpolate(f_hat, size=(pn_next, pn_next), mode='area').view(B, C, -1).transpose(1, 2))
         return torch.cat(next_scales, dim=1) if len(next_scales) else None    # cat BlCs to BLC, this should be float32
     

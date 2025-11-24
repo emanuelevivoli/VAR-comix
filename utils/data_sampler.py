@@ -4,8 +4,8 @@ from torch.utils.data.sampler import Sampler
 
 
 class EvalDistributedSampler(Sampler):
-    def __init__(self, dataset, num_replicas, rank):
-        seps = np.linspace(0, len(dataset), num_replicas+1, dtype=int)
+    def __init__(self, dataset, dataset_len, num_replicas, rank):
+        seps = np.linspace(0, dataset_len, num_replicas+1, dtype=int)
         beg, end = seps[:-1], seps[1:]
         beg, end = beg[rank], end[rank]
         self.indices = tuple(range(beg, end))
